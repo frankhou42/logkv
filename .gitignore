@@ -1,0 +1,5 @@
+build/
+build-asan/
+build-mut/
+*.o
+.DS_Store
