@@ -1,0 +1,16 @@
+runs=3 (table shows the median across runs); raw CSV: results/bench.csv
+
+== write: 100 B values, latency per Write() call ==
+policy             p50 us     p95 us     p99 us       puts/s
+fsync-per-put      3987.2     4341.3     6533.5          262
+batch-16           3996.7     5002.2     6292.9         4027
+no-sync               2.5        3.2        6.4       363251
+
+== read: random Get() on 100000 keys, 100 B values ==
+p50 0.92 us   p95 1.21 us   (page cache warm)
+
+== recover: DB::Open on a log of fixed size, 1 KiB values ==
+   log MiB    records      open ms      MiB/s
+         1        997          4.7        211
+        16      15929         73.9        216
+       128     127373        606.5        211

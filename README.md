@@ -1,25 +1,35 @@
 # LogKV
 
-A small crash-safe key-value store in C++17: an append-only log with CRC-checked records, an in-memory hash index, atomic write batches, crash recovery and compaction. About 550 lines of library code (with comments) with no dependencies.
+A small key-value store in C++17 with **process-crash recovery**: an append-only log with CRC-checked records, an in-memory hash index, atomic write batches, crash recovery and compaction. About 550 lines of library code (with comments) with no dependencies.
 
-**The demo:** start a writer, `kill -9` it at a random moment, restart it, and check that every write it acknowledged is still there. Repeat 25 times on the same store.
+**The demo:** start a writer, `kill -9` it at a random moment, restart it, and check that every write it acknowledged is still there. Repeat 25 times on the same store. The verify step checks three things. Every acknowledged key is present with the right value. A key written but not yet acknowledged is either absent or complete, never partial. New writes on the recovered store survive another kill and restart.
 
 ```
-$ make crash-demo
+$ python3 scripts/crash_demo.py --seed 2026
+seed=2026 store=<tmpdir>/db
+
 == 1. kill -9 at a random moment, restart, verify ==
-round  1: committed=    37  unacked_but_present=1  torn_tail_bytes=0  OK
-round  2: committed=   123  unacked_but_present=1  torn_tail_bytes=0  OK
+round  1: committed=    19  unacked_but_present=1  torn_tail_bytes=0  OK
+round  2: committed=    79  unacked_but_present=1  torn_tail_bytes=0  OK
+round  3: committed=   139  unacked_but_present=1  torn_tail_bytes=0  OK
 ...
-round 25: committed=  1528  unacked_but_present=1  torn_tail_bytes=0  OK
+round 23: committed=  1350  unacked_but_present=1  torn_tail_bytes=0  OK
+round 24: committed=  1384  unacked_but_present=1  torn_tail_bytes=0  OK
+round 25: committed=  1480  unacked_but_present=1  torn_tail_bytes=0  OK
 
 == 2. torn write: persist half a record, then crash ==
-writer exited with 42 during append #38; committed=1565  torn_tail_bytes=480  OK
+writer exited with 42 during append #27; committed=1506  torn_tail_bytes=389  OK
 
 == 3. compact, restart, verify ==
-compacted 884308 -> 851362 bytes  OK
+compacted 849964 -> 817861 bytes  OK
 
-PASS: 1565 committed keys, 0 failures (seed=414690112)
+== 4. new writes after recovery: kill -9 again, restart, verify ==
+wrote 65 more committed keys; all 1571 verified after restart  OK
+
+PASS: 1571 committed keys, 0 failures (seed=2026)
 ```
+
+Full output: [`results/crash_demo.txt`](results/crash_demo.txt). Each run picks kill times at random, so counts differ between runs unless you pass the same `--seed`. Even then, timing varies.
 
 ## Build and run
 
@@ -30,7 +40,7 @@ make            # library, CLI, tests, benchmark
 make test       # unit + property tests
 make sanitize   # the same tests under AddressSanitizer + UBSan
 make crash-demo # the kill -9 demo above
-make bench      # write throughput by durability policy
+make bench      # write/read latency, recovery time; raw CSV in results/
 
 ./build/logkv put /tmp/db hello world
 ./build/logkv get /tmp/db hello
@@ -69,16 +79,29 @@ A mutation check: with the tail `ftruncate` in recovery disabled, `TornTailAtEve
 
 ## Benchmark
 
-`make bench` on an M1 Pro MacBook (APFS, internal SSD), 100-byte values:
+`make bench` runs each measurement 3 times and prints the median. The raw per-run numbers are in [`results/bench.csv`](results/bench.csv), and the machine, compiler and commit are in [`results/bench-env.txt`](results/bench-env.txt). Measured on an M1 Pro MacBook (APFS, internal SSD).
 
-| Policy | ops/s | µs/op |
-|---|---:|---:|
-| fsync every put | 242 | 4131 |
-| batch of 16, one fsync | 3,983 | 251 |
-| batch of 128, one fsync | 26,397 | 38 |
-| no fsync | 360,957 | 2.8 |
+**Write latency**, 100 B values, timed per `Write()` call:
 
-The cost is almost all `F_FULLFSYNC`. Group commit spreads it over a batch, so throughput grows roughly linearly with batch size. Expect different absolute numbers on Linux, where `fdatasync` on a typical NVMe drive is far cheaper than `F_FULLFSYNC`.
+| Policy | p50 | p95 | p99 | puts/s |
+|---|---:|---:|---:|---:|
+| fsync every put | 3,987 µs | 4,341 µs | 6,534 µs | 262 |
+| batch of 16, one fsync | 3,997 µs | 5,002 µs | 6,293 µs | 4,027 |
+| no fsync (page cache only) | 2.5 µs | 3.2 µs | 6.4 µs | 363,251 |
+
+The fsync dominates: one `F_FULLFSYNC` takes about 4 ms whether it covers 1 put or 16. Group commit therefore raises throughput about 15× at the same per-call latency. Without fsync, a put costs only the `pwrite`, about 1,500× cheaper, and the price is durability across power loss. On Linux, `fdatasync` on NVMe is usually much cheaper than macOS `F_FULLFSYNC`, so expect a smaller gap there.
+
+**Read latency:** random `Get` on 100k keys: p50 0.92 µs, p95 1.21 µs. That is one hash lookup plus one `pread`, measured with a warm page cache.
+
+**Recovery time** (`DB::Open`), 1 KiB values:
+
+| Log size | Records | Open time |
+|---:|---:|---:|
+| 1 MiB | 997 | 4.7 ms |
+| 16 MiB | 15,929 | 73.9 ms |
+| 128 MiB | 127,373 | 606.5 ms |
+
+Recovery time grows linearly with log size, at about 210 MiB/s. Replay does two `pread` calls per record. Reading the log in large buffered chunks would be the next optimization, and compaction keeps the log small in the first place. These runs had a warm page cache. A cold-cache open after a reboot also pays the disk read.
 
 ## Limits of the demo
 
