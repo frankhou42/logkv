@@ -1,6 +1,6 @@
 # LogKV
 
-A small crash-safe key-value store in C++17: an append-only log with CRC-checked records, an in-memory hash index, atomic write batches, crash recovery and compaction. About 400 lines of library code with no dependencies.
+A small crash-safe key-value store in C++17: an append-only log with CRC-checked records, an in-memory hash index, atomic write batches, crash recovery and compaction. About 550 lines of library code (with comments) with no dependencies.
 
 **The demo:** start a writer, `kill -9` it at a random moment, restart it, and check that every write it acknowledged is still there. Repeat 25 times on the same store.
 
