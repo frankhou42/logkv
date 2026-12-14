@@ -10,6 +10,7 @@ acknowledged write survived:
                     record and then exit, like a crash between two disk
                     writes. Recovery must drop the half record.
   3. compaction     compact the store, then verify again.
+  4. keep going     write more on the recovered store, kill -9, verify.
 
 A write counts as committed when the writer printed "ACK i", which it does
 only after Put(i) returned, i.e. after fsync.
@@ -120,6 +121,21 @@ def main():
     ok, vout = verify(binary, db_dir, next_key)
     failures += not ok or out.returncode != 0
     print(f"{out.stdout.strip()}  {'OK' if ok else 'FAIL'}")
+
+    print("\n== 4. new writes after recovery: kill -9 again, restart, verify ==")
+    before = next_key
+    proc, log = run_writer(binary, db_dir, next_key, ack_log)
+    time.sleep(rng.uniform(0.1, 0.3))
+    os.kill(proc.pid, signal.SIGKILL)
+    proc.wait()
+    log.close()
+    a = last_ack(ack_log)
+    next_key = a + 1 if a is not None else next_key
+    ok, out = verify(binary, db_dir, next_key)
+    ok = ok and next_key > before
+    failures += not ok
+    print(f"wrote {next_key - before} more committed keys; all {next_key} "
+          f"verified after restart  {'OK' if ok else 'FAIL'}")
 
     shutil.rmtree(work)
     print(f"\n{'PASS' if failures == 0 else 'FAIL'}: {next_key} committed keys, "

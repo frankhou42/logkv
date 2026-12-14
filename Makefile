@@ -33,8 +33,13 @@ test: $(BUILD)/test_db
 crash-demo: $(BUILD)/logkv
 	python3 scripts/crash_demo.py --bin $(BUILD)/logkv
 
+# Writes results/bench.csv (raw per-run numbers), results/bench.txt (summary)
+# and results/bench-env.txt (machine, compiler, commit).
 bench: $(BUILD)/logkv_bench
-	$(BUILD)/logkv_bench
+	@mkdir -p results
+	@{ date -u; uname -srm; sysctl -n machdep.cpu.brand_string 2>/dev/null || grep -m1 "model name" /proc/cpuinfo; $(CXX) --version | head -1; \
+	   echo "CXXFLAGS=$(CXXFLAGS)"; git rev-parse HEAD 2>/dev/null; } > results/bench-env.txt
+	$(BUILD)/logkv_bench --csv results/bench.csv | tee results/bench.txt
 
 # AddressSanitizer + UndefinedBehaviorSanitizer build of the test suite.
 sanitize:
