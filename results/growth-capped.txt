@@ -1,0 +1,10 @@
+Linux container (Docker Desktop, ext4 on overlayfs), memory + swap capped at 48 MB, one run each.
+  docker run --memory 48m --memory-swap 48m ... logkv_growth --log-mib N --puts 200 [--flush-mib 8]
+Times in ms.
+
+log MiB  flush during fill   result
+512      none                killed by the kernel (OOM) before the first measurement, 2 of 2 runs
+512      every 8 MiB         put p50 0.47  p99 1.12  cold open 2653  compact 471  open after compact 112  peak RSS 10.4 MiB
+1024     every 8 MiB         put p50 0.48  p99 0.93  cold open 5269  compact 446  open after compact 141  peak RSS 10.5 MiB
+
+At a 96 MB cap without flushing, 512 MiB finished once and 1024 MiB was killed once.

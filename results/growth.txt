@@ -1,0 +1,7 @@
+20,000 live keys, 1 KiB values, median of 3 runs; times in ms, sizes in MiB
+      log MiB      put p50      put p99    cold open    warm open      compact  longest put    after MiB   open after     peak RSS
+         33.0          4.0          8.7        173.4        156.4        107.6        107.4         20.0         76.2         10.9
+        129.0          4.0          8.0        644.1        631.4        105.0        104.8         20.0         75.9         10.9
+        513.0          4.0          7.3       2501.8       2497.0        113.4        113.2         20.0         76.7         10.8
+       1025.0          4.0          8.0       5150.9       5117.6        140.3        140.1         20.0         76.7          9.7
+share of the log still in the page cache before a cold open: 0.0% at most

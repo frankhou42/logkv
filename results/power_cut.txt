@@ -1,0 +1,16 @@
+seed=2026 ops=160 platform=Darwin
+
+policy                    calls   disks  tested  lost acked     worst  refused   wrong
+sync every put              545    1176    1176           0         0        0       0
+sync every 16 (batch)        41     183     183           0         0        0       0
+no sync                     385    3226     600         280        25      128       0
+control: sync is a lie      545   20418     600         360       151      205       0
+
+'lost acked': disks where an acknowledged write is gone. 'worst': most acknowledged
+ops lost on one disk. 'refused': strict recovery reported a hole. 'wrong': disks
+whose contents match no point in history.
+
+PASS: sync every put
+PASS: sync every 16 (batch)
+PASS: no sync never returns a wrong state (losing data is expected)
+PASS: the control loses acknowledged data, so the simulator can see a missing sync
