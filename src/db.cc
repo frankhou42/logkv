@@ -5,9 +5,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <stdexcept>
 #include <system_error>
 
@@ -133,6 +135,48 @@ bool ValidateOps(std::string_view ops, uint32_t count) {
   return pos == ops.size();
 }
 
+// Reads the record at `off` into *payload. Returns null if it is valid, else
+// what is wrong with it.
+const char* ReadRecord(int fd, uint64_t off, uint64_t size, std::string* payload) {
+  char hdr[kHeaderSize];
+  if (off + kHeaderSize > size || !PreadAll(fd, hdr, kHeaderSize, off))
+    return "incomplete header";
+  uint32_t len = GetU32(hdr + 4);
+  if (len < 4 || len > kMaxRecord) return "impossible length";
+  if (off + kHeaderSize + len > size) return "record runs past the end of the file";
+  payload->resize(len);
+  if (!PreadAll(fd, payload->data(), len, off + kHeaderSize)) return "short read";
+  uint32_t crc = Crc32(hdr + 4, 4);
+  crc = Crc32(payload->data(), len, crc);
+  if (crc != GetU32(hdr)) return "checksum mismatch";
+  if (!ValidateOps(std::string_view(*payload).substr(4), GetU32(payload->data())))
+    return "malformed operations";
+  return nullptr;
+}
+
+// Offset of the first valid record that starts after `bad`. The bad record's
+// own length can't be trusted, so every byte offset is tried. The fields of the
+// record and its first op are checked first, so few offsets need a checksum.
+std::optional<uint64_t> FindRecordAfter(int fd, uint64_t bad, uint64_t size) {
+  constexpr uint64_t kMinRecord = kHeaderSize + 4 + kOpHeaderSize;
+  constexpr uint64_t kWindow = 1u << 20;
+  std::string buf, payload;
+  for (uint64_t base = bad + 1; base + kMinRecord <= size; base += kWindow) {
+    buf.resize(std::min(kWindow + kMinRecord - 1, size - base));
+    if (!PreadAll(fd, buf.data(), buf.size(), base)) return std::nullopt;
+    for (uint64_t i = 0; i < kWindow && i + kMinRecord <= buf.size(); ++i) {
+      const char* p = buf.data() + i;
+      const uint64_t len = GetU32(p + 4);
+      const uint8_t op = static_cast<uint8_t>(p[12]);
+      if (len > kMaxRecord || base + i + kHeaderSize + len > size) continue;
+      if (GetU32(p + 8) == 0 || (op != kOpPut && op != kOpDelete)) continue;
+      if (4 + kOpHeaderSize + uint64_t(GetU32(p + 13)) + GetU32(p + 17) > len) continue;
+      if (!ReadRecord(fd, base + i, size, &payload)) return base + i;
+    }
+  }
+  return std::nullopt;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- WriteBatch
@@ -167,6 +211,10 @@ DB::~DB() {
 std::unique_ptr<DB> DB::Open(const std::string& dir, Options opts) {
   if (::mkdir(dir.c_str(), 0755) != 0 && errno != EEXIST)
     ThrowErrno("mkdir " + dir);
+  // Until the parent directory is synced, a power loss can drop `dir` and
+  // every write in it. Synced on each open, not only when mkdir succeeds,
+  // because an earlier process may have died between the two steps.
+  SyncDir(std::filesystem::canonical(dir).parent_path().string());
 
   std::unique_ptr<DB> db(new DB(dir, opts));
 
@@ -181,11 +229,9 @@ std::unique_ptr<DB> DB::Open(const std::string& dir, Options opts) {
   std::string compact_path = dir + "/" + kCompactName;
   ::unlink(compact_path.c_str());
 
-  struct stat st;
-  bool existed = ::stat(db->log_path_.c_str(), &st) == 0;
   db->fd_ = ::open(db->log_path_.c_str(), O_CREAT | O_RDWR, 0644);
   if (db->fd_ < 0) ThrowErrno("open " + db->log_path_);
-  if (!existed) SyncDir(dir);
+  SyncDir(dir);  // on each open, for the same reason as above
 
   db->Recover();
   return db;
@@ -198,36 +244,32 @@ void DB::Recover() {
 
   uint64_t off = 0;
   std::string payload;
-  while (off + kHeaderSize <= size) {
-    char hdr[kHeaderSize];
-    if (!PreadAll(fd_, hdr, kHeaderSize, off)) break;
-    uint32_t crc = GetU32(hdr);
-    uint32_t len = GetU32(hdr + 4);
-    if (len < 4 || len > kMaxRecord || off + kHeaderSize + len > size) break;
-
-    payload.resize(len);
-    if (!PreadAll(fd_, payload.data(), len, off + kHeaderSize)) break;
-    uint32_t actual = Crc32(hdr + 4, 4);
-    actual = Crc32(payload.data(), len, actual);
-    if (actual != crc) break;
-
+  const char* problem = nullptr;
+  while (off < size) {
+    problem = ReadRecord(fd_, off, size, &payload);
+    if (problem) break;
     uint32_t count = GetU32(payload.data());
-    std::string_view ops(payload.data() + 4, len - 4);
-    if (!ValidateOps(ops, count)) break;
-
-    ApplyOps(ops, count, off + kHeaderSize + 4);
+    ApplyOps(std::string_view(payload).substr(4), count, off + kHeaderSize + 4);
     stats_.records++;
     stats_.ops += count;
-    off += kHeaderSize + len;
+    off += kHeaderSize + payload.size();
+  }
+
+  if (problem && opts_.recovery == Recovery::kStrict) {
+    if (auto next = FindRecordAfter(fd_, off, size)) {
+      throw CorruptionError(
+          "logkv: " + log_path_ + " is corrupt at offset " + std::to_string(off) +
+              " (" + problem + "), but there are valid records from offset " +
+              std::to_string(*next) + " on. The file was not changed.",
+          off, *next);
+    }
   }
 
   stats_.valid_bytes = off;
   stats_.discarded_bytes = size - off;
   end_ = off;
   if (off < size) {
-    // Torn or corrupt tail: everything from the first bad record on was never
-    // acknowledged as committed (or is unreadable), so cut it off before new
-    // appends land behind it.
+    // Cut the bad tail off before new appends land behind it.
     if (::ftruncate(fd_, static_cast<off_t>(off)) != 0) ThrowErrno("ftruncate");
     SyncFd(fd_);
   }
@@ -392,7 +434,16 @@ void DB::Compact() {
     errno = saved;
     ThrowErrno("rename");
   }
-  SyncDir(dir_);
+  try {
+    SyncDir(dir_);
+  } catch (...) {
+    // The old log no longer has a name, so writes to fd_ would be lost, and we
+    // can't tell whether the rename is durable. Either log holds every
+    // acknowledged write, so reopening is safe.
+    broken_ = true;
+    ::close(out);
+    throw;
+  }
 
   ::close(fd_);
   fd_ = out;  // same inode now lives at log_path_

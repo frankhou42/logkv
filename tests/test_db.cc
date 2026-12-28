@@ -255,6 +255,120 @@ void TestStaleCompactionFileIgnored() {
   RemoveDir(dir);
 }
 
+// Damage every byte of every record but the last. Strict mode must name the
+// offset and leave the file alone; truncate mode must keep what came before.
+void TestStrictReportsMidLogCorruption() {
+  auto dir = TempDir();
+  const std::string log = dir + "/data.log";
+  std::vector<uint64_t> start = {0};
+  {
+    auto db = logkv::DB::Open(dir, NoSync());
+    for (int i = 0; i < 5; ++i) {
+      db->Put("k" + std::to_string(i), std::string(20 + i, 'v'));
+      start.push_back(db->log_bytes());
+    }
+  }
+  const std::string full = ReadFile(log);
+  for (size_t rec = 0; rec < 4; ++rec) {
+    for (uint64_t i = start[rec]; i < start[rec + 1]; ++i) {
+      std::string bad = full;
+      bad[i] = static_cast<char>(bad[i] ^ 0x5a);
+      WriteFile(log, bad);
+      bool reported = false;
+      try {
+        logkv::DB::Open(dir, NoSync());
+      } catch (const logkv::CorruptionError& e) {
+        reported = e.bad_offset == start[rec] && e.next_valid_offset == start[rec + 1];
+      }
+      CHECK(reported);
+      CHECK(ReadFile(log) == bad);
+    }
+    auto o = NoSync();
+    o.recovery = logkv::Recovery::kTruncate;
+    auto db = logkv::DB::Open(dir, o);
+    CHECK_EQ(db->Size(), rec);
+    CHECK_EQ(db->recovery_stats().discarded_bytes, full.size() - start[rec]);
+  }
+  RemoveDir(dir);
+}
+
+// The search for a later record reads the file in 1 MiB windows. Put the next
+// valid record on every side of a window edge, behind a large bad record.
+void TestStrictFindsRecordsAcrossWindows() {
+  auto dir = TempDir();
+  const std::string log = dir + "/data.log";
+  for (int delta = -24; delta <= 24; ++delta) {
+    ::unlink(log.c_str());
+    uint64_t second;
+    {
+      auto db = logkv::DB::Open(dir, NoSync());
+      db->Put("big", std::string((1 << 20) - 24 + delta, 'b'));
+      second = db->log_bytes();
+      db->Put("small", "s");
+    }
+    std::string bad = ReadFile(log);
+    bad[100] = '!';
+    WriteFile(log, bad);
+    uint64_t found = 0;
+    try {
+      logkv::DB::Open(dir, NoSync());
+    } catch (const logkv::CorruptionError& e) {
+      found = e.next_valid_offset;
+    }
+    CHECK_EQ(found, second);
+  }
+  RemoveDir(dir);
+}
+
+// Known limit: if a torn final record holds a value that is itself a LogKV
+// record, strict mode can't tell it from a later record. It refuses to open
+// rather than guess; truncate mode opens it.
+void TestStrictRefusesTornRecordHoldingARecord() {
+  auto dir = TempDir();
+  const std::string log = dir + "/data.log";
+  std::string inner;
+  {
+    auto db = logkv::DB::Open(dir, NoSync());
+    db->Put("inner", "record");
+    inner = ReadFile(log);
+    db->Put("outer", inner + "tail");
+  }
+  const std::string full = ReadFile(log);
+  WriteFile(log, full.substr(0, full.size() - 1));
+  bool refused = false;
+  try {
+    logkv::DB::Open(dir, NoSync());
+  } catch (const logkv::CorruptionError&) {
+    refused = true;
+  }
+  CHECK(refused);
+  auto o = NoSync();
+  o.recovery = logkv::Recovery::kTruncate;
+  CHECK_EQ(*logkv::DB::Open(dir, o)->Get("inner"), "record");
+  RemoveDir(dir);
+}
+
+// If the directory sync after compaction's rename fails, the open log has no
+// name any more. Writes must be refused, not acknowledged and lost.
+void TestFailedSyncAfterCompactionStopsWrites() {
+  if (::geteuid() == 0) return;  // root ignores permissions
+  auto dir = TempDir();
+  auto db = logkv::DB::Open(dir, NoSync());
+  db->Put("a", "alpha");
+  CHECK(::chmod(dir.c_str(), 0300) == 0);  // rename works, open for sync fails
+  bool compact_failed = false, write_refused = false;
+  try { db->Compact(); } catch (const std::exception&) { compact_failed = true; }
+  try { db->Put("b", "beta"); } catch (const std::exception&) { write_refused = true; }
+  CHECK(::chmod(dir.c_str(), 0700) == 0);
+  CHECK(compact_failed);
+  CHECK(write_refused);
+  db.reset();
+  db = logkv::DB::Open(dir, NoSync());
+  CHECK_EQ(*db->Get("a"), "alpha");
+  CHECK_EQ(db->Size(), 1u);
+  RemoveDir(dir);
+}
+
 void TestSecondOpenIsRejected() {
   auto dir = TempDir();
   auto db = logkv::DB::Open(dir, NoSync());
@@ -323,6 +437,10 @@ int main() {
       {"BatchIsAtomic", TestBatchIsAtomic},
       {"Compaction", TestCompaction},
       {"StaleCompactionFileIgnored", TestStaleCompactionFileIgnored},
+      {"StrictReportsMidLogCorruption", TestStrictReportsMidLogCorruption},
+      {"StrictFindsRecordsAcrossWindows", TestStrictFindsRecordsAcrossWindows},
+      {"StrictRefusesTornRecordHoldingARecord", TestStrictRefusesTornRecordHoldingARecord},
+      {"FailedSyncAfterCompactionStopsWrites", TestFailedSyncAfterCompactionStopsWrites},
       {"SecondOpenIsRejected", TestSecondOpenIsRejected},
       {"RandomizedAgainstModel", TestRandomizedAgainstModel},
   };

@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -27,11 +28,34 @@
 
 namespace logkv {
 
+// What Open does when it finds a bad record.
+//
+// A crash can only damage the end of the log, so a bad record with nothing
+// valid after it is a torn write: both modes cut it off. A bad record with
+// valid records after it was damaged later (bit rot, a stray write), and those
+// later records hold acknowledged data.
+enum class Recovery {
+  kStrict,    // throw CorruptionError and leave the file untouched
+  kTruncate,  // cut the log at the first bad record, wherever it is
+};
+
+class CorruptionError : public std::runtime_error {
+ public:
+  CorruptionError(const std::string& what, uint64_t bad, uint64_t next)
+      : std::runtime_error(what), bad_offset(bad), next_valid_offset(next) {}
+  const uint64_t bad_offset;         // start of the first bad record
+  const uint64_t next_valid_offset;  // first valid record after it
+};
+
 struct Options {
   // When true, Put/Delete/Write return only after the record is on stable
   // storage (fdatasync on Linux, F_FULLFSYNC on macOS). When false, a process
   // crash loses nothing but a power loss can lose recent writes.
   bool sync = true;
+
+  // With sync = false, a power loss can also leave a hole in the middle of the
+  // unsynced part of the log. kStrict reports that as corruption too.
+  Recovery recovery = Recovery::kStrict;
 };
 
 struct RecoveryStats {
@@ -57,8 +81,9 @@ class WriteBatch {
 class DB {
  public:
   // Opens (creating if needed) the store in `dir`, replays the log, and
-  // truncates any torn or corrupt tail. Takes an exclusive flock on the
-  // directory; a second Open on the same directory throws.
+  // truncates a torn tail. Damage before the tail is handled as
+  // Options::recovery says. Takes an exclusive flock on the directory; a
+  // second Open on the same directory throws.
   static std::unique_ptr<DB> Open(const std::string& dir, Options opts = {});
   ~DB();
 

@@ -21,8 +21,13 @@ int Usage() {
                "  logkv scan    DIR\n"
                "  logkv stats   DIR\n"
                "  logkv compact DIR\n"
+               "  logkv repair  DIR            # cut the log at the first bad record\n"
                "  logkv writer  DIR START      # put key-i forever, print 'ACK i'\n"
-               "  logkv verify  DIR ACKED      # check keys [0, ACKED) survived\n");
+               "  logkv verify  DIR ACKED      # check keys [0, ACKED) survived\n"
+               "  logkv replay  DIR sync|nosync  # run ops from stdin, print 'ACK n'\n"
+               "\n"
+               "A log that is damaged before its last record is refused (exit 3), and\n"
+               "'repair' drops everything from the damage on. Copy the file first.\n");
   return 2;
 }
 
@@ -33,6 +38,40 @@ std::string ValueFor(uint64_t i) {
   std::string v = "value-" + std::to_string(i) + "-";
   v.append(16 + (i * 37) % 1000, static_cast<char>('a' + i % 26));
   return v;
+}
+
+void Ack(uint64_t i) {
+  std::string ack = "ACK " + std::to_string(i) + "\n";
+  if (::write(STDOUT_FILENO, ack.data(), ack.size()) < 0) std::exit(1);
+}
+
+// Runs ops from stdin: "put K V", "del K", "commit" (writes the ops since the
+// last commit as one batch, then prints 'ACK n', n = ops committed so far) and
+// "compact". The power-cut simulator generates the script, so it knows the
+// exact state the store should have after every op.
+void Replay(logkv::DB* db) {
+  std::string word, key, value;
+  logkv::WriteBatch batch;
+  uint64_t ops = 0;
+  while (std::cin >> word) {
+    if (word == "put") {
+      std::cin >> key >> value;
+      batch.Put(key, value);
+      ++ops;
+    } else if (word == "del") {
+      std::cin >> key;
+      batch.Delete(key);
+      ++ops;
+    } else if (word == "commit") {
+      db->Write(batch);
+      batch = {};
+      Ack(ops);
+    } else if (word == "compact") {
+      db->Compact();
+    } else {
+      throw std::runtime_error("replay: unknown op " + word);
+    }
+  }
 }
 
 void PrintStats(const logkv::DB& db) {
@@ -52,7 +91,10 @@ int main(int argc, char** argv) {
   const std::string dir = argv[2];
 
   try {
-    auto db = logkv::DB::Open(dir);
+    logkv::Options opts;
+    if (cmd == "replay" && argc == 4) opts.sync = std::string(argv[3]) != "nosync";
+    if (cmd == "repair" && argc == 3) opts.recovery = logkv::Recovery::kTruncate;
+    auto db = logkv::DB::Open(dir, opts);
 
     if (cmd == "put" && argc == 5) {
       db->Put(argv[3], argv[4]);
@@ -66,7 +108,7 @@ int main(int argc, char** argv) {
       auto keys = db->Keys();
       std::sort(keys.begin(), keys.end());
       for (const auto& k : keys) std::cout << k << "\t" << *db->Get(k) << "\n";
-    } else if (cmd == "stats" && argc == 3) {
+    } else if ((cmd == "stats" || cmd == "repair") && argc == 3) {
       PrintStats(*db);
     } else if (cmd == "compact" && argc == 3) {
       uint64_t before = db->log_bytes();
@@ -80,9 +122,10 @@ int main(int argc, char** argv) {
       uint64_t i = std::strtoull(argv[3], nullptr, 10);
       for (;; ++i) {
         db->Put(KeyFor(i), ValueFor(i));
-        std::string ack = "ACK " + std::to_string(i) + "\n";
-        if (::write(STDOUT_FILENO, ack.data(), ack.size()) < 0) return 1;
+        Ack(i);
       }
+    } else if (cmd == "replay" && argc == 4) {
+      Replay(db.get());
     } else if (cmd == "verify" && argc == 4) {
       uint64_t acked = std::strtoull(argv[3], nullptr, 10);
       PrintStats(*db);
@@ -111,6 +154,9 @@ int main(int argc, char** argv) {
     } else {
       return Usage();
     }
+  } catch (const logkv::CorruptionError& e) {
+    std::fprintf(stderr, "error: %s\n", e.what());
+    return 3;
   } catch (const std::exception& e) {
     std::fprintf(stderr, "error: %s\n", e.what());
     return 1;
